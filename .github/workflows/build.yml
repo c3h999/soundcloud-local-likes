@@ -1,0 +1,48 @@
+name: Build LocalLikes.dylib (iOS arm64)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile LocalLikes.dylib for iOS arm64
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "Using iOS SDK: $SDK"
+          mkdir -p build
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -Wno-deprecated-declarations \
+            -install_name "@executable_path/Frameworks/LocalLikes.dylib" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -framework CoreData \
+            -framework AVFoundation \
+            -framework CoreMedia \
+            -framework PhotosUI \
+            -framework UniformTypeIdentifiers \
+            -framework QuartzCore \
+            -o build/LocalLikes.dylib \
+            Sources/LocalLikes.m
+          file build/LocalLikes.dylib
+          otool -L build/LocalLikes.dylib
+          ls -lh build/LocalLikes.dylib
+
+      - name: Upload LocalLikes.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalLikes-dylib
+          path: build/LocalLikes.dylib
