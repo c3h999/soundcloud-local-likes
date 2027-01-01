@@ -1212,6 +1212,11 @@ static UIColor *ll_hairline(void)    { return [UIColor colorWithWhite:1.00 alpha
 
 @end
 
+static int64_t gLLPendingLocalAlbumId = 0;
+static CFAbsoluteTime gLLPendingLocalAlbumTime = 0;
+static CFAbsoluteTime gLLLastStationOrExternalTime = 0;
+static const void *kLLAssocLocalAlbumIdKey = &kLLAssocLocalAlbumIdKey;
+
 #pragma mark - NSURLProtocol: Direct Zero-Latency Local Artwork Delivery for Kingfisher & URLSession
 
 @interface LLArtworkURLProtocol : NSURLProtocol
@@ -1242,11 +1247,29 @@ static UIColor *ll_hairline(void)    { return [UIColor colorWithWhite:1.00 alpha
     return NO;
 }
 
++ (void)ll_observeExternalNavigationURL:(NSURL *)url {
+    if (!url) return;
+    NSString *abs = url.absoluteString.lowercaseString;
+    if (!abs || [abs containsString:@"artworks-local"]) return;
+    if ([abs containsString:@"system-playlists"] ||
+        [abs containsString:@"track-stations"] ||
+        [abs containsString:@"artist-stations"] ||
+        [abs containsString:@"/stations/"] ||
+        [abs containsString:@"/stations?"]) {
+        gLLPendingLocalAlbumId = 0;
+        gLLPendingLocalAlbumTime = 0;
+        gLLLastStationOrExternalTime = CFAbsoluteTimeGetCurrent();
+    }
+}
+
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    [self ll_observeExternalNavigationURL:request.URL];
     return [self ll_matchesURL:request.URL] || [self ll_isLocalLikeAPIRequest:request];
 }
 
 + (BOOL)canInitWithTask:(NSURLSessionTask *)task {
+    [self ll_observeExternalNavigationURL:task.currentRequest.URL];
+    [self ll_observeExternalNavigationURL:task.originalRequest.URL];
     return [self ll_matchesURL:task.currentRequest.URL] ||
            [self ll_matchesURL:task.originalRequest.URL] ||
            [self ll_isLocalLikeAPIRequest:task.currentRequest] ||
@@ -1572,8 +1595,6 @@ static NSString *ll_mime_for_ext(NSString *ext) {
 
 static BOOL gLLAllowLocalDelete = NO;
 static BOOL gLLInternalFetch = NO;
-static BOOL gLLLastOpenedPlaylistIsLocal = NO;
-static int64_t gLLLastOpenedAlbumId = 0;
 
 static BOOL ll_isProtectedLocalObject(NSManagedObject *obj) {
     if (!obj) return NO;
@@ -1761,7 +1782,7 @@ static void ll_safeSet(NSManagedObject *obj, NSString *key, id value) {
         gLLInternalFetch = YES;
         @try {
             NSManagedObject *currentUser = [self findCurrentUserInContext:ctx];
-            if (!currentUser) { self->_isSyncing = NO; return; }
+            if (!currentUser) { gLLInternalFetch = NO; self->_isSyncing = NO; return; }
             NSDictionary *defaults = [self sampleRealTrackDefaultsInContext:ctx];
             NSString *artSuffix = defaults[@"artSuffix"] ?: @"-{size}.jpg";
             NSDate *farFuture = [NSDate dateWithTimeIntervalSinceNow:86400.0 * 3650.0];
@@ -4185,6 +4206,29 @@ typedef NS_ENUM(NSInteger, LLScreenMode) {
     return NO;
 }
 
+// Detect top-left square track artwork (Track Detail / Profile avatar) — never present on Likes!
+- (BOOL)hasTopLeftTrackArtworkIn:(UIView *)root safeTop:(CGFloat)safeTop {
+    if (!root || !root.layer) return NO;
+    CGFloat viewW = root.bounds.size.width;
+    NSMutableArray<CALayer *> *stack = [NSMutableArray arrayWithObject:root.layer];
+    NSInteger visited = 0;
+    while (stack.count > 0 && visited < 600) {
+        CALayer *l = stack.lastObject;
+        [stack removeLastObject];
+        visited++;
+        if (l.hidden || l.opacity < 0.1) continue;
+        CGRect r = [l convertRect:l.bounds toLayer:root.layer];
+        if (r.size.width >= 76.0 && r.size.width <= 165.0 &&
+            fabs(r.size.width - r.size.height) < 12.0 &&
+            r.origin.x >= 4.0 && r.origin.x <= viewW * 0.16 &&
+            r.origin.y >= (safeTop + 30.0) && r.origin.y <= (safeTop + 155.0)) {
+            return YES;
+        }
+        for (CALayer *sub in l.sublayers) [stack addObject:sub];
+    }
+    return NO;
+}
+
 // Find exact Y of the big white circular Play button (exact same centerY as ↓ in Likes and ⋯ in Album!)
 - (CGFloat)findPlayButtonCenterYInView:(UIView *)root minY:(CGFloat)minY maxY:(CGFloat)maxY {
     if (!root || !root.layer) return -1.0;
@@ -4371,14 +4415,26 @@ typedef NS_ENUM(NSInteger, LLScreenMode) {
                          [cls localizedCaseInsensitiveContainsString:@"VPlaylistDetailHostingController"] ||
                          [self hasCenteredAlbumArtworkIn:vc.view];
     if (isAlbumScreen) {
-        if (!gLLLastOpenedPlaylistIsLocal) {
-            LLLog(@"Classify -> Skip external SoundCloud album cls=%@", shortCls);
+        NSNumber *claimedAid = objc_getAssociatedObject(vc, kLLAssocLocalAlbumIdKey);
+        if (!claimedAid) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (gLLPendingLocalAlbumId > 0 &&
+                (now - gLLPendingLocalAlbumTime) < 4.0 &&
+                gLLPendingLocalAlbumTime >= gLLLastStationOrExternalTime) {
+                claimedAid = @(gLLPendingLocalAlbumId);
+                objc_setAssociatedObject(vc, kLLAssocLocalAlbumIdKey, claimedAid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                gLLPendingLocalAlbumId = 0;
+                gLLPendingLocalAlbumTime = 0;
+            }
+        }
+        if (claimedAid.longLongValue <= 0) {
+            LLLog(@"Classify -> Skip external album/station cls=%@", shortCls);
             [self removeButtonsInViewTree:vc.view];
             return;
         }
         CGFloat albumPlayY = [self findPlayButtonCenterYInView:vc.view minY:295.0 maxY:560.0];
         if (albumPlayY > 0) {
-            LLLog(@"Classify -> LocalAlbumDetail (aid=%lld) cls=%@ playY=%.1f", gLLLastOpenedAlbumId, shortCls, albumPlayY);
+            LLLog(@"Classify -> LocalAlbumDetail (aid=%lld) cls=%@ playY=%.1f", claimedAid.longLongValue, shortCls, albumPlayY);
             [self placeButtonOnVC:vc mode:LLScreenModeAlbum exactPlayY:albumPlayY];
             return;
         }
@@ -4387,8 +4443,15 @@ typedef NS_ENUM(NSInteger, LLScreenMode) {
     }
 
     // 2. My Likes screen ONLY:
-    //    Must NOT be Albums/Playlists/Profile AND MUST have the real circular Play button in the Likes header band (safeTop + 125..215)!
-    //    Zero fallback when playY < 0 -> guarantees ZERO button on Albums list, Profile, Home, Feed, Search, Settings!
+    //    Reject Track Detail / Profile screens that have a top-left square artwork near safeTop
+    if ([self hasTopLeftTrackArtworkIn:vc.view safeTop:safeTop]) {
+        LLLog(@"Classify -> Skip TrackDetail/Profile (top-left artwork) cls=%@", shortCls);
+        [self removeButtonsInViewTree:vc.view];
+        return;
+    }
+
+    //    Must NOT be Albums/Playlists/Profile/Stations/Downloads/History AND MUST have the real circular Play button in the tighter Likes header band (safeTop + 115..172)!
+    //    Zero fallback when playY < 0 -> guarantees ZERO button on Albums list, Profile, Home, Feed, Search, Settings, Track Detail, Station!
     NSString *navT = vc.navigationItem.title ?: @"";
     NSString *vcT  = vc.title ?: @"";
     NSString *topText = [self findTopHeaderTextIn:vc.view] ?: @"";
@@ -4398,19 +4461,22 @@ typedef NS_ENUM(NSInteger, LLScreenMode) {
         [navT isEqualToString:@"Плейлисты"] || [navT isEqualToString:@"Playlists"] ||
         [navT isEqualToString:@"Профиль"] || [navT isEqualToString:@"Profile"] ||
         [topLower containsString:@"альбом"] || [topLower containsString:@"album"] ||
-        [topLower containsString:@"плейлист"] || [topLower containsString:@"playlist"]) {
+        [topLower containsString:@"плейлист"] || [topLower containsString:@"playlist"] ||
+        [topLower containsString:@"станции"] || [topLower containsString:@"stations"] ||
+        [topLower containsString:@"загрузки"] || [topLower containsString:@"downloads"] ||
+        [topLower containsString:@"история"] || [topLower containsString:@"history"]) {
         [self removeButtonsInViewTree:vc.view];
         return;
     }
 
-    CGFloat likesPlayY = [self findPlayButtonCenterYInView:vc.view minY:(safeTop + 125.0) maxY:(safeTop + 215.0)];
+    CGFloat likesPlayY = [self findPlayButtonCenterYInView:vc.view minY:(safeTop + 115.0) maxY:(safeTop + 172.0)];
     if (likesPlayY > 0) {
         LLLog(@"Classify -> Likes cls=%@ playY=%.1f safeTop=%.1f", shortCls, likesPlayY, safeTop);
         [self placeButtonOnVC:vc mode:LLScreenModeLikes exactPlayY:likesPlayY];
         return;
     }
 
-    // Any other NaryaScreenHostingController (Albums list, Profile, Home, Feed, Search, Settings): NO button!
+    // Any other NaryaScreenHostingController (Albums list, Profile, Home, Feed, Search, Settings, Track Detail, Station): NO button!
     LLLog(@"Classify -> None cls=%@ safeTop=%.1f", shortCls, safeTop);
     [self removeButtonsInViewTree:vc.view];
 }
@@ -4419,17 +4485,26 @@ typedef NS_ENUM(NSInteger, LLScreenMode) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self classifyAndAttachOnVC:vc isExplicitAlbumVC:isAlbumVC];
     });
-    // One gentle follow-up pass 0.25s later in case SwiftUI lays out the search bar or album cover slightly after viewDidAppear
+    // Follow-up passes in case SwiftUI lays out the search bar or album cover slightly after viewDidAppear
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self classifyAndAttachOnVC:vc isExplicitAlbumVC:isAlbumVC];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self classifyAndAttachOnVC:vc isExplicitAlbumVC:isAlbumVC];
     });
 }
 
 - (void)handleViewWillDisappearForVC:(UIViewController *)vc {
     if (!vc) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self removeButtonsInViewTree:vc.view];
-    });
+    if (objc_getAssociatedObject(vc, kLLAssocLocalAlbumIdKey) != nil) {
+        gLLPendingLocalAlbumId = 0;
+        gLLPendingLocalAlbumTime = 0;
+    }
+    if (vc.isMovingFromParentViewController || vc.isBeingDismissed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self removeButtonsInViewTree:vc.view];
+        });
+    }
 }
 
 - (void)presentManagerWithInitialTab:(NSInteger)tabIndex {
@@ -4553,25 +4628,38 @@ static NSArray *ll_executeFetchRequest(NSManagedObjectContext *self, SEL _cmd, N
         if ([ent isEqualToString:@"CDPlaylist"] || [ent isEqualToString:@"CDPlaylistTrack"]) {
             @try {
                 NSString *pf = req.predicate.predicateFormat ?: @"";
-                if ([pf containsString:@"soundcloud:playlists:9900"]) {
-                    gLLLastOpenedPlaylistIsLocal = YES;
+                NSString *pfLow = pf.lowercaseString;
+                if ([pf containsString:@"soundcloud:playlists:9900"] && ![pf containsString:@" IN "]) {
+                    int64_t aid = 0;
                     NSRange r = [pf rangeOfString:@"soundcloud:playlists:"];
                     if (r.location != NSNotFound) {
                         NSString *tail = [pf substringFromIndex:r.location + r.length];
-                        gLLLastOpenedAlbumId = [tail longLongValue];
+                        aid = [tail longLongValue];
                     }
-                    LLLog(@"AlbumFetch(%@) -> LOCAL album %lld", ent, gLLLastOpenedAlbumId);
-                } else if ([pf containsString:@"soundcloud:playlists:"] && ![pf containsString:@" IN "]) {
-                    gLLLastOpenedPlaylistIsLocal = NO;
-                    gLLLastOpenedAlbumId = 0;
-                    LLLog(@"AlbumFetch(%@) -> EXTERNAL SoundCloud album", ent);
-                } else if ([ent isEqualToString:@"CDPlaylist"] && res.count == 1) {
+                    gLLPendingLocalAlbumId = aid;
+                    gLLPendingLocalAlbumTime = CFAbsoluteTimeGetCurrent();
+                    LLLog(@"AlbumFetch(%@) -> PENDING LOCAL album %lld", ent, aid);
+                } else if ([pfLow containsString:@"system-playlists"] ||
+                           [pfLow containsString:@"station"] ||
+                           ([pf containsString:@"soundcloud:playlists:"] && ![pf containsString:@" IN "])) {
+                    gLLPendingLocalAlbumId = 0;
+                    gLLPendingLocalAlbumTime = 0;
+                    gLLLastStationOrExternalTime = CFAbsoluteTimeGetCurrent();
+                    LLLog(@"AlbumFetch(%@) -> EXTERNAL/STATION cleared pending", ent);
+                } else if ([ent isEqualToString:@"CDPlaylist"] && res.count == 1 && ![pf containsString:@" IN "] && ([pf containsString:@"=="] || req.fetchLimit == 1)) {
                     NSString *urn = [res.firstObject valueForKey:@"urnString"];
-                    if ([urn isKindOfClass:[NSString class]] && [urn hasPrefix:@"soundcloud:playlists:"]) {
-                        BOOL isLoc = [urn hasPrefix:kLLLocalPlaylistURNPrefix];
-                        gLLLastOpenedPlaylistIsLocal = isLoc;
-                        gLLLastOpenedAlbumId = isLoc ? [[[urn componentsSeparatedByString:@":"] lastObject] longLongValue] : 0;
-                        LLLog(@"AlbumFetch(CDPlaylist single) -> %@ (%@)", isLoc ? @"LOCAL" : @"EXTERNAL", urn);
+                    if ([urn isKindOfClass:[NSString class]] && urn.length > 0) {
+                        if ([urn hasPrefix:kLLLocalPlaylistURNPrefix]) {
+                            int64_t aid = [[[urn componentsSeparatedByString:@":"] lastObject] longLongValue];
+                            gLLPendingLocalAlbumId = aid;
+                            gLLPendingLocalAlbumTime = CFAbsoluteTimeGetCurrent();
+                            LLLog(@"AlbumFetch(CDPlaylist single) -> PENDING LOCAL (%@)", urn);
+                        } else {
+                            gLLPendingLocalAlbumId = 0;
+                            gLLPendingLocalAlbumTime = 0;
+                            gLLLastStationOrExternalTime = CFAbsoluteTimeGetCurrent();
+                            LLLog(@"AlbumFetch(CDPlaylist single) -> EXTERNAL (%@)", urn);
+                        }
                     }
                 }
             } @catch (NSException *ex) {}
@@ -4663,7 +4751,7 @@ static void ll_swizzleClass(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
 __attribute__((constructor))
 static void LocalLikesInit(void) {
     @autoreleasepool {
-        LLLog(@"LocalLikes v11 loaded!");
+        LLLog(@"LocalLikes v12 loaded!");
         [NSURLProtocol registerClass:[LLArtworkURLProtocol class]];
 
         // Inject LLArtworkURLProtocol into EVERY NSURLSessionConfiguration & NSURLSession (including Kingfisher!)
